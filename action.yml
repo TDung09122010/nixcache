@@ -1,0 +1,96 @@
+name: "nixcache"
+description: "GHCR-backed Nix binary cache (unlimited public storage, zstd, O(1) index, configurable Priority)"
+
+inputs:
+  repo:
+    description: "GitHub owner/repo hosting the GHCR cache"
+    default: ""
+  priority:
+    description: "Nix cache priority returned by /nix-cache-info"
+    default: "25"
+  signing-key:
+    description: "Nix private signing key (NIX_SIGNING_KEY)"
+    default: ""
+  token:
+    description: "GitHub token with packages:write permission"
+    default: ${{ github.token }}
+  workers:
+    description: "Parallel compress/upload workers"
+    default: "4"
+  mode:
+    description: "serve (start proxy & configure Nix) or push (upload unsigned store paths)"
+    default: "serve"
+  paths:
+    description: "Space-separated store paths to push when mode=push"
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run nixcache
+      shell: bash
+      env:
+        NIXCACHE_REPO: ${{ inputs.repo || github.repository }}
+        NIXCACHE_PRIORITY: ${{ inputs.priority }}
+        NIXCACHE_WORKERS: ${{ inputs.workers }}
+        GITHUB_TOKEN: ${{ inputs.token }}
+        SIGNING_KEY: ${{ inputs.signing-key }}
+        MODE: ${{ inputs.mode }}
+        PUSH_PATHS: ${{ inputs.paths }}
+      run: |
+        set -euo pipefail
+
+        # Build nixcache from this action directory using Nix
+        BIN="$(nix build --no-link --print-out-paths "path:${{ github.action_path }}#default")/bin/nixcache"
+
+        if [[ -n "$SIGNING_KEY" ]]; then
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/nixcache-signing.key"
+          chmod 600 "$RUNNER_TEMP/nixcache-signing.key"
+          export NIXCACHE_SIGNING_KEY_FILE="$RUNNER_TEMP/nixcache-signing.key"
+        fi
+
+        if [[ "$MODE" == "serve" ]]; then
+          NIXCACHE_UPSTREAM="" "$BIN" serve >/tmp/nixcache.log 2>&1 &
+          for _ in $(seq 1 20); do
+            if curl -fs --max-time 2 http://127.0.0.1:37515/nix-cache-info >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          # Append safely to nix.conf without overwriting existing extra-substituters
+          NIX_CONF="/etc/nix/nix.conf"
+          if [[ ! -w "$NIX_CONF" ]] && [[ ! -w "$(dirname "$NIX_CONF")" ]]; then
+            NIX_CONF="${HOME}/.config/nix/nix.conf"
+            mkdir -p "$(dirname "$NIX_CONF")"
+          fi
+
+          append_nix_list() {
+            local key="$1" val="$2" file="$3"
+            if grep -q "^${key} *=" "$file" 2>/dev/null; then
+              sed -i "s|^${key} *=.*|& ${val}|" "$file"
+            else
+              echo "${key} = ${val}" >> "$file"
+            fi
+          }
+
+          append_nix_list "extra-substituters" "http://127.0.0.1:37515" "$NIX_CONF"
+          append_nix_list "extra-trusted-substituters" "http://127.0.0.1:37515" "$NIX_CONF"
+          if [[ -n "${NIXCACHE_SIGNING_KEY_FILE:-}" ]]; then
+            PUB="$(nix key convert-secret-to-public < "$NIXCACHE_SIGNING_KEY_FILE" 2>/dev/null || true)"
+            if [[ -n "$PUB" ]]; then
+              append_nix_list "extra-trusted-public-keys" "$PUB" "$NIX_CONF"
+            fi
+          fi
+          echo ">>> nixcache proxy ready on http://127.0.0.1:37515 (priority=${NIXCACHE_PRIORITY})"
+        elif [[ "$MODE" == "push" ]]; then
+          if [[ -z "$PUSH_PATHS" ]]; then
+            echo ">>> No paths specified for mode=push"
+            exit 0
+          fi
+          read -r -a PATH_ARR <<< "$PUSH_PATHS"
+          "$BIN" push "${PATH_ARR[@]}"
+        else
+          echo "!!! Unknown mode: $MODE (expected 'serve' or 'push')" >&2
+          exit 1
+        fi

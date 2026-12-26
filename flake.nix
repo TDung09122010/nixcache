@@ -1,10 +1,5 @@
 {
-  description = "nixcache-oci: Self-hosted Nix binary cache via GHCR (OCI registry)";
-
-  nixConfig = {
-    extra-substituters = [ "http://localhost:37515" ];
-    extra-trusted-public-keys = [ ];
-  };
+  description = "nixcache: Fast GHCR-backed Nix binary cache daemon & GitHub Action";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -15,111 +10,107 @@
     systems = [ "x86_64-linux" "aarch64-linux" ];
     forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f system);
   in {
-
     packages = forAllSystems (system:
-    let pkgs = nixpkgs.legacyPackages.${system};
-    in {
-      cache-proxy = pkgs.stdenv.mkDerivation {
-        pname = "nixcache-proxy";
-        version = "0.1.0";
-        src = ./proxy;
-        nativeBuildInputs = [ pkgs.python3 ];
-        installPhase = ''
-          mkdir -p $out/bin
-          cp main.py $out/bin/nixcache-proxy
-          chmod +x $out/bin/nixcache-proxy
-          patchShebangs $out/bin/nixcache-proxy
-        '';
-      };
-    });
+      let pkgs = nixpkgs.legacyPackages.${system};
+      in {
+        default = pkgs.buildGoModule {
+          pname = "nixcache";
+          version = "0.1.0";
+          src = ./.;
+          vendorHash = null;
+          subPackages = [ "cmd/nixcache" ];
+          meta = {
+            description = "Fast GHCR-backed Nix binary cache proxy and delta uploader";
+            mainProgram = "nixcache";
+          };
+        };
+      });
 
     apps = forAllSystems (system: {
-      cache-proxy = {
+      default = {
         type = "app";
-        program = "${self.packages.${system}.cache-proxy}/bin/nixcache-proxy";
+        program = "${self.packages.${system}.default}/bin/nixcache";
       };
     });
 
     nixosModules.default = { config, pkgs, lib, ... }:
-    let cfg = config.services.nixcache-proxy;
-    in {
-      options.services.nixcache-proxy = {
-        enable = lib.mkEnableOption "nixcache-proxy OCI substituter bridge";
-        repo = lib.mkOption {
-          type = lib.types.str;
-          default = "cmspam/nixcache-oci";
-          description = "GitHub owner/repo hosting the OCI cache.";
+      let cfg = config.services.nixcache;
+      in {
+        options.services.nixcache = {
+          enable = lib.mkEnableOption "nixcache GHCR binary cache proxy";
+          repo = lib.mkOption {
+            type = lib.types.str;
+            default = "TDung09122010/nixcache";
+            description = "GitHub owner/repo hosting the public GHCR OCI cache.";
+          };
+          port = lib.mkOption {
+            type = lib.types.port;
+            default = 37515;
+            description = "Port the local proxy listens on.";
+          };
+          listenAddress = lib.mkOption {
+            type = lib.types.str;
+            default = "127.0.0.1";
+            description = "Bind address (use 0.0.0.0 to share across LAN).";
+          };
+          priority = lib.mkOption {
+            type = lib.types.int;
+            default = 25;
+            description = "Nix binary cache priority returned by /nix-cache-info (lower = higher priority).";
+          };
+          indexTTL = lib.mkOption {
+            type = lib.types.int;
+            default = 300;
+            description = "Index refresh interval in seconds.";
+          };
+          publicKey = lib.mkOption {
+            type = lib.types.str;
+            default = "";
+            description = "Public signing key for verifying cached paths.";
+          };
+          requireSignatures = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = "Keep true (recommended). Setting false disables sig checks globally in Nix.";
+          };
+          upstreamCaches = lib.mkOption {
+            type = lib.types.listOf lib.types.str;
+            default = [ "https://cache.nixos.org" ];
+            description = "Fallback upstream binary caches.";
+          };
         };
-        port = lib.mkOption {
-          type = lib.types.port;
-          default = 37515;
-          description = "Port the proxy listens on.";
-        };
-        listenAddress = lib.mkOption {
-          type = lib.types.str;
-          default = "127.0.0.1";
-          example = "0.0.0.0";
-          description = ''
-            Address the proxy binds to.
-            Use "127.0.0.1" for local-only access (default).
-            Use "0.0.0.0" to serve the cache to other machines on your network.
-          '';
-        };
-        publicKey = lib.mkOption {
-          type = lib.types.str;
-          default = "";
-          example = "my-cache-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-          description = ''
-            Public key for verifying cache signatures.
-            Generate with: nix-store --generate-binary-cache-key my-cache-1 secret.key public.key
-            The proxy also exposes the key at http://localhost:PORT/public-key
-            Leave empty and set requireSignatures = false to use without signing.
-          '';
-        };
-        requireSignatures = lib.mkOption {
-          type = lib.types.bool;
-          default = true;
-          description = ''
-            Whether to require valid signatures from this cache.
-            Set to false if you haven't configured a signing key.
-            When true, you must also set publicKey.
-          '';
-        };
-      };
 
-      config = lib.mkIf cfg.enable {
-        systemd.services.nixcache-proxy = {
-          description = "Nix binary cache proxy for GHCR";
-          wantedBy = [ "multi-user.target" ];
-          after = [ "network-online.target" ];
-          wants = [ "network-online.target" ];
-          environment = {
-            NIXCACHE_REPO = cfg.repo;
-            NIXCACHE_PORT = toString cfg.port;
-            NIXCACHE_LISTEN = cfg.listenAddress;
-            # DynamicUser has no writable $HOME, so the proxy's default
-            # Path.home()/.cache path resolves to /.cache on a read-only
-            # root fs. Every request thread crashes mkdir'ing there. Point
-            # at systemd's CacheDirectory = "nixcache-proxy" instead.
-            NIXCACHE_INDEX_DIR = "/var/cache/nixcache-proxy";
+        config = lib.mkIf cfg.enable {
+          systemd.services.nixcache = {
+            description = "Nixcache v2 GHCR proxy";
+            wantedBy = [ "multi-user.target" ];
+            after = [ "network-online.target" ];
+            wants = [ "network-online.target" ];
+            environment = {
+              NIXCACHE_REPO = cfg.repo;
+              NIXCACHE_PORT = toString cfg.port;
+              NIXCACHE_LISTEN = cfg.listenAddress;
+              NIXCACHE_PRIORITY = toString cfg.priority;
+              NIXCACHE_INDEX_TTL = toString cfg.indexTTL;
+              NIXCACHE_UPSTREAM = lib.concatStringsSep " " cfg.upstreamCaches;
+              NIXCACHE_INDEX_DIR = "/var/cache/nixcache";
+            };
+            serviceConfig = {
+              ExecStart = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/nixcache serve";
+              Restart = "on-failure";
+              DynamicUser = true;
+              CacheDirectory = "nixcache";
+              TimeoutStopSec = "10s";
+            };
           };
-          serviceConfig = {
-            ExecStart = "${self.packages.${pkgs.stdenv.hostPlatform.system}.cache-proxy}/bin/nixcache-proxy";
-            Restart = "on-failure";
-            DynamicUser = true;
-            CacheDirectory = "nixcache-proxy";
-            # Belt-and-suspenders: if the proxy ever stalls during
-            # shutdown, don't make rebuilds wait 90s for SIGKILL.
-            TimeoutStopSec = "10s";
+
+          nix.settings = {
+            extra-substituters = [ "http://localhost:${toString cfg.port}" ];
+            extra-trusted-substituters = [ "http://localhost:${toString cfg.port}" ];
+            extra-trusted-public-keys = lib.mkIf (cfg.publicKey != "") [ cfg.publicKey ];
+            require-sigs = lib.mkIf (!cfg.requireSignatures) false;
           };
-        };
-        nix.settings = {
-          extra-substituters = [ "http://localhost:${toString cfg.port}" ];
-          extra-trusted-substituters = [ "http://localhost:${toString cfg.port}" ];
-          extra-trusted-public-keys = lib.mkIf (cfg.publicKey != "") [ cfg.publicKey ];
-          require-sigs = lib.mkIf (!cfg.requireSignatures) false;
         };
       };
-    };
   };
 }
