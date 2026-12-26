@@ -10,4 +10,4 @@
         inherit (nixcfg.nixosConfigurations) nixos;
       };
     };
-}}
+}
