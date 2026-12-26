@@ -2,7 +2,7 @@ name: Update Flake and Rebuild Cache
 
 on:
   schedule:
-    - cron: '0 4 * * 0'   # twice daily, 4am and 4pm UTC
+    - cron: '0 4 * * 0'   # weekly, Sunday 4am UTC
   workflow_dispatch:
 
 permissions:
@@ -12,34 +12,36 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
     steps:
-      - uses: actions/checkout@v4
-
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@v1.3.1
         with:
-          preinstalled-runtimes: true
+          tool-cache: false
           android: true
           dotnet: true
           haskell: true
           large-packages: true
           docker-images: true
-          swap-storage: false
+          swap-storage: true
+
+      - uses: actions/checkout@v4
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
         with:
           extra-conf: |
-            system-features = big-parallel gccarch-x86-64-v3 gccarch-skylake
-            substituters = https://nyx-cache.chaotic.cx/ https://cache.lantian.pub/lantian https://my-nixos-v3.cachix.org https://cache.nixos.org/
-            trusted-public-keys = nyx-cache.chaotic.cx:dJxTrgMC3V3cFfyIiBQDQorG6k1LsqurH/srpMSq7qk= lantian:WVGO7vsRMSEN+h7Lp7kv6SAmrkEXgUGbbXm7jMDjBuQ= my-nixos-v3.cachix.org-1:N9p8XCfhGHu8xjREuAW8wocs90dy0gmvAutcAmT2Qnc= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+            system-features = nixos-test benchmark big-parallel kvm gccarch-skylake
+            extra-substituters = https://nyx-cache.chaotic.cx/ https://cache.lantian.pub/lantian
+            extra-trusted-public-keys = nyx-cache.chaotic.cx:dJxTrgMC3V3cFfyIiBQDQorG6k1LsqurH/srpMSq7qk= lantian:WVGO7vsRMSEN+h7Lp7kv6SAmrkEXgUGbbXm7jMDjBuQ=
+            narinfo-cache-negative-ttl = 3600
+            narinfo-cache-positive-ttl = 3600
 
       - name: Setup signing key
         run: |
           if [[ -n "${{ secrets.NIX_SIGNING_KEY }}" ]]; then
             echo "${{ secrets.NIX_SIGNING_KEY }}" > "$RUNNER_TEMP/signing-key"
             echo "NIXCACHE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing-key" >> "$GITHUB_ENV"
+            nix key convert-secret-to-public < "$RUNNER_TEMP/signing-key" > "$RUNNER_TEMP/signing-key.pub" 2>/dev/null || true
           else
             echo ">>> No signing key configured — cache will be unsigned"
           fi

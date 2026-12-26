@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-REPO = os.environ.get("NIXCACHE_REPO", "cmspam/mynixcache-oci")
+REPO = os.environ.get("NIXCACHE_REPO", "TDung09122010/nixcache")
 REGISTRY = os.environ.get("NIXCACHE_REGISTRY", "ghcr.io")
 PORT = int(os.environ.get("NIXCACHE_PORT", "37515"))
 LISTEN_ADDR = os.environ.get("NIXCACHE_LISTEN", "127.0.0.1")
@@ -221,7 +221,7 @@ def get_nci_response() -> bytes:
     lines = [
         "StoreDir: /nix/store",
         "WantMassQuery: 1",
-        "Priority: 40",
+        "Priority: 25",
     ]
     return "\n".join(lines).encode() + b"\n"
 

@@ -27,9 +27,11 @@ err()  { echo "!!! $*" >&2; }
 
 # Get a GHCR auth token via OCI token exchange
 oci_token=""
+oci_token_time=0
 oci_get_token() {
-    if [[ -n "$oci_token" ]]; then return; fi
-
+    local now
+    now=$(date +%s)
+    if [[ -n "$oci_token" ]] && (( now - oci_token_time < 240 )); then return; fi
     local cred_token
     if [[ -n "${GITHUB_TOKEN:-}" ]]; then
         cred_token="$GITHUB_TOKEN"
@@ -266,7 +268,7 @@ export_paths_directly() {
         local nar_file="$CACHE_DIR/nar/${hash}.nar.xz"
 
         # Dump and compress the NAR
-        nix-store --dump "$store_path" | xz -1 > "$nar_file"
+        nix-store --dump "$store_path" | xz -T0 -1 > "$nar_file"
 
         local file_size file_hash
         file_size=$(stat -c%s "$nar_file")
@@ -393,6 +395,8 @@ upload_to_oci() {
             --argjson nar_size "$nar_size" \
             '{hash: $hash, narinfo_file: $narinfo_file, nar_digest: $nar_digest, nar_size: $nar_size}' \
             >> "$receipts_file"
+
+	rm -f "$nar_file"
 
         uploaded=$((uploaded + 1))
     done
@@ -547,7 +551,7 @@ PYEOF
         }')
 
     oci_push_manifest "cache-index" "$manifest"
-    info "Cache index updated ($(echo "$new_entries" | jq 'length') new entries)"
+    info "Cache index updated"
 }
 
 # ── Main pipeline ─────────────────────────────────────────────────────
@@ -597,10 +601,27 @@ start_self_substituter() {
             nix_conf="${HOME}/.config/nix/nix.conf"
             mkdir -p "$(dirname "$nix_conf")"
         fi
-        cat >> "$nix_conf" <<EOF
-extra-substituters = http://127.0.0.1:37515
-extra-trusted-substituters = http://127.0.0.1:37515
-EOF
+        _append_nix_list() {
+            local key="$1" val="$2" file="$3"
+            if grep -q "^${key} *=" "$file" 2>/dev/null; then
+                sed -i "s|^${key} *=.*|& ${val}|" "$file"
+            else
+                echo "${key} = ${val}" >> "$file"
+            fi
+        }
+
+        _append_nix_list "extra-substituters" "http://127.0.0.1:37515" "$nix_conf"
+        _append_nix_list "extra-trusted-substituters" "http://127.0.0.1:37515" "$nix_conf"
+        info "Added self-substituter to $nix_conf"
+
+        if [[ -n "${NIXCACHE_SIGNING_KEY_FILE:-}" ]] && [[ -f "$NIXCACHE_SIGNING_KEY_FILE" ]]; then
+            local pub_key
+            pub_key=$(nix key convert-secret-to-public < "$NIXCACHE_SIGNING_KEY_FILE" 2>/dev/null || true)
+            if [[ -n "$pub_key" ]]; then
+                _append_nix_list "extra-trusted-public-keys" "$pub_key" "$nix_conf"
+                info "Trusted own public key: $pub_key"
+            fi
+        fi
         info "Added self-substituter to $nix_conf"
 
         # Trust our own signing key so Nix will accept signed NARs served

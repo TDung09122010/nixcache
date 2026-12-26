@@ -13,28 +13,29 @@ permissions:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
     steps:
-      - uses: actions/checkout@v4
-
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@v1.3.1
         with:
-          preinstalled-runtimes: true
+          tool-cache: false
           android: true
           dotnet: true
           haskell: true
           large-packages: true
           docker-images: true
-          swap-storage: false
+          swap-storage: true
+
+      - uses: actions/checkout@v4
 
       - name: Install Nix
         uses: DeterminateSystems/nix-installer-action@main
         with:
           extra-conf: |
-            system-features = big-parallel gccarch-x86-64-v3 gccarch-skylake
-            substituters = https://nyx-cache.chaotic.cx/ https://cache.lantian.pub/lantian https://my-nixos-v3.cachix.org https://cache.nixos.org/
-            trusted-public-keys = nyx-cache.chaotic.cx:dJxTrgMC3V3cFfyIiBQDQorG6k1LsqurH/srpMSq7qk= lantian:WVGO7vsRMSEN+h7Lp7kv6SAmrkEXgUGbbXm7jMDjBuQ= my-nixos-v3.cachix.org-1:N9p8XCfhGHu8xjREuAW8wocs90dy0gmvAutcAmT2Qnc= cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+            system-features = nixos-test benchmark big-parallel kvm gccarch-skylake
+            extra-substituters = https://nyx-cache.chaotic.cx/ https://cache.lantian.pub/lantian
+            extra-trusted-public-keys = nyx-cache.chaotic.cx:dJxTrgMC3V3cFfyIiBQDQorG6k1LsqurH/srpMSq7qk= lantian:WVGO7vsRMSEN+h7Lp7kv6SAmrkEXgUGbbXm7jMDjBuQ=
+            narinfo-cache-negative-ttl = 3600
+            narinfo-cache-positive-ttl = 3600
 
       - name: Setup signing key
         run: |
@@ -43,41 +44,24 @@ jobs:
             echo "NIXCACHE_SIGNING_KEY_FILE=$RUNNER_TEMP/signing-key" >> "$GITHUB_ENV"
             echo ">>> Signing key configured"
 
-            # Extract and commit the public key so it's always in the repo
-            nix key convert-secret-to-public < "$RUNNER_TEMP/signing-key" > public-key.txt 2>/dev/null || true
-            if [[ -f public-key.txt ]] && [[ -s public-key.txt ]]; then
+            nix key convert-secret-to-public < "$RUNNER_TEMP/signing-key" > "$RUNNER_TEMP/signing-key.pub" 2>/dev/null || true
+            if [[ -s "$RUNNER_TEMP/signing-key.pub" ]]; then
+              cp "$RUNNER_TEMP/signing-key.pub" public-key.txt
               echo ">>> Public key: $(cat public-key.txt)"
             fi
           else
             echo ">>> No signing key configured — cache will be unsigned"
-            echo "::notice::Cache packages will not be signed. Set NIX_SIGNING_KEY secret to enable signing. Clients will need require-sigs = false."
+            echo "::notice::Cache packages will not be signed. Set NIX_SIGNING_KEY secret to enable signing."
           fi
 
-      - name: Update flake inputs and commit changes
+      - name: Commit public-key.txt if changed
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          # Update flake inputs
-          cd config
-          nix flake update
-          cd ..
-
-          # Stage any changes (flake.lock, public-key.txt)
-          git add -A
-          if git diff --cached --quiet; then
-            echo ">>> No changes to commit"
-          else
-            CHANGES=""
-            git diff --cached --name-only | while read f; do
-              case "$f" in
-                config/flake.lock) CHANGES="${CHANGES}updated flake inputs, " ;;
-                public-key.txt)    CHANGES="${CHANGES}updated public key, " ;;
-              esac
-            done
-            git commit -m "auto: update flake inputs and cache metadata"
+          if [[ -f public-key.txt ]] && ! git diff --quiet public-key.txt 2>/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add public-key.txt
+            git commit -m "auto: update public key"
             git push
-            echo ">>> Committed changes"
           fi
 
       - name: Log in to GHCR
