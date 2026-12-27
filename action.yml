@@ -1,5 +1,5 @@
 name: "nixcache"
-description: "GHCR-backed Nix binary cache (unlimited public storage, zstd, O(1) index, configurable Priority)"
+description: "GHCR-backed Nix binary cache (unlimited public storage, zstd, O(1) index, shard+merge, configurable Priority)"
 
 inputs:
   repo:
@@ -18,10 +18,16 @@ inputs:
     description: "Parallel compress/upload workers"
     default: "4"
   mode:
-    description: "serve (start proxy & configure Nix) or push (upload unsigned store paths)"
+    description: "serve (start proxy & configure Nix), push (upload unsigned store paths), or merge (merge shard tags into cache-index)"
     default: "serve"
+  tag:
+    description: "Target OCI tag for mode=push (default: cache-index; use shard-<pkg> for parallel Stage 1)"
+    default: "cache-index"
   paths:
     description: "Space-separated store paths to push when mode=push"
+    default: ""
+  shards:
+    description: "Space-separated shard tags to merge into cache-index when mode=merge"
     default: ""
 
 runs:
@@ -33,10 +39,12 @@ runs:
         NIXCACHE_REPO: ${{ inputs.repo || github.repository }}
         NIXCACHE_PRIORITY: ${{ inputs.priority }}
         NIXCACHE_WORKERS: ${{ inputs.workers }}
+        NIXCACHE_TAG: ${{ inputs.tag }}
         GITHUB_TOKEN: ${{ inputs.token }}
         SIGNING_KEY: ${{ inputs.signing-key }}
         MODE: ${{ inputs.mode }}
         PUSH_PATHS: ${{ inputs.paths }}
+        SHARD_TAGS: ${{ inputs.shards }}
       run: |
         set -euo pipefail
 
@@ -90,7 +98,16 @@ runs:
           fi
           read -r -a PATH_ARR <<< "$PUSH_PATHS"
           "$BIN" push "${PATH_ARR[@]}"
+        elif [[ "$MODE" == "merge" ]]; then
+          if [[ -z "$SHARD_TAGS" ]]; then
+            echo ">>> No shards specified for mode=merge"
+            exit 0
+          fi
+          read -r -a SHARD_ARR <<< "$SHARD_TAGS"
+          "$BIN" merge "${SHARD_ARR[@]}"
+          # Refresh running local proxy if present so subsequent nix build sees merged paths immediately
+          curl -fs -X POST http://127.0.0.1:37515/_refresh >/dev/null 2>&1 || true
         else
-          echo "!!! Unknown mode: $MODE (expected 'serve' or 'push')" >&2
+          echo "!!! Unknown mode: $MODE (expected 'serve', 'push', or 'merge')" >&2
           exit 1
         fi

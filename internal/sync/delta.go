@@ -24,6 +24,66 @@ type Options struct {
 	SigningKeyFile string
 	Workers        int
 	WorkDir        string
+	Tag            string // target OCI tag ("cache-index" by default, or "shard-<pkg>")
+}
+
+func SanitizeTag(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return "cache-index"
+	}
+	var b strings.Builder
+	for _, r := range tag {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), ".-")
+	if out == "" {
+		return "cache-index"
+	}
+	if len(out) > 128 {
+		out = out[:128]
+	}
+	return out
+}
+
+func loadIndexTag(ctx context.Context, client *oci.Client, repo, registry, tag string) (index.Index, bool) {
+	idx := index.NewIndex(repo, registry)
+	manifest, err := client.GetManifest(ctx, tag)
+	if err != nil || manifest == nil || len(manifest.Layers) == 0 {
+		return idx, false
+	}
+	data, err := client.GetBlob(ctx, manifest.Layers[0].Digest)
+	if err != nil {
+		return idx, false
+	}
+	if err := json.Unmarshal(data, &idx); err != nil {
+		return index.NewIndex(repo, registry), false
+	}
+	if idx.Entries == nil {
+		idx.Entries = map[string]index.Entry{}
+	}
+	return idx, true
+}
+
+func publishIndexTag(ctx context.Context, client *oci.Client, idx index.Index, tag string) error {
+	indexBytes, err := idx.Marshal()
+	if err != nil {
+		return err
+	}
+	indexDigest, indexSize, err := client.PushBlobBytes(ctx, indexBytes)
+	if err != nil {
+		return err
+	}
+	cfgDigest, cfgSize, err := client.PushBlobBytes(ctx, []byte("{}"))
+	if err != nil {
+		return err
+	}
+	manifest := oci.BuildIndexManifest(cfgDigest, cfgSize, indexDigest, indexSize)
+	return client.PutManifest(ctx, tag, manifest)
 }
 
 type nixPathInfo struct {
@@ -218,17 +278,18 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 		defer os.RemoveAll(workDir)
 	}
 
-	// 1. Load existing index from GHCR (if any)
-	idx := index.NewIndex(opts.Repo, opts.Registry)
-	if manifest, err := client.GetManifest(ctx, "cache-index"); err == nil && manifest != nil && len(manifest.Layers) > 0 {
-		if data, err := client.GetBlob(ctx, manifest.Layers[0].Digest); err == nil {
-			_ = json.Unmarshal(data, &idx)
-			if idx.Entries == nil {
-				idx.Entries = map[string]index.Entry{}
-			}
-		}
+	targetTag := SanitizeTag(opts.Tag)
+
+	// 1. Load main cache-index as baseline (to avoid re-uploading already cached paths)
+	mainIdx, _ := loadIndexTag(ctx, client, opts.Repo, opts.Registry, "cache-index")
+	log.Printf("[nixcache] main cache-index entries: %d (target tag: %s)", len(mainIdx.Entries), targetTag)
+
+	// When writing to a shard tag, keep shard state separate from cache-index
+	idx := mainIdx
+	if targetTag != "cache-index" {
+		idx, _ = loadIndexTag(ctx, client, opts.Repo, opts.Registry, targetTag)
+		log.Printf("[nixcache] existing shard %s entries: %d", targetTag, len(idx.Entries))
 	}
-	log.Printf("[nixcache] existing index entries: %d", len(idx.Entries))
 
 	// 2. Inspect closure once and keep only unsigned paths not yet in GHCR
 	closure, err := queryClosure(ctx, rootPaths)
@@ -243,6 +304,9 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 			continue
 		}
 		h := storeHash(p.Path)
+		if _, exists := mainIdx.Entries[h]; exists {
+			continue
+		}
 		if _, exists := idx.Entries[h]; exists {
 			continue
 		}
@@ -384,23 +448,45 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 	}
 	idx.Merge(newEntries, newRoots, publicKey)
 
-	indexBytes, err := idx.Marshal()
-	if err != nil {
-		return len(newEntries), err
-	}
-	indexDigest, indexSize, err := client.PushBlobBytes(ctx, indexBytes)
-	if err != nil {
-		return len(newEntries), err
-	}
-	cfgDigest, cfgSize, err := client.PushBlobBytes(ctx, []byte("{}"))
-	if err != nil {
-		return len(newEntries), err
-	}
-	manifest := oci.BuildIndexManifest(cfgDigest, cfgSize, indexDigest, indexSize)
-	if err := client.PutManifest(ctx, "cache-index", manifest); err != nil {
+	if err := publishIndexTag(ctx, client, idx, targetTag); err != nil {
 		return len(newEntries), err
 	}
 
-	log.Printf("[nixcache] cache index updated: %d new, %d total, %d failed", len(newEntries), len(idx.Entries), failures)
+	log.Printf("[nixcache] tag %s updated: %d new, %d total, %d failed", targetTag, len(newEntries), len(idx.Entries), failures)
 	return len(newEntries), nil
+}
+
+// MergeShards merges multiple per-package shard tags into the single cache-index manifest.
+// Missing shard tags are skipped so partial Stage 1 builds still merge cleanly.
+func MergeShards(ctx context.Context, client *oci.Client, opts Options, shardTags []string) (int, error) {
+	mainIdx, _ := loadIndexTag(ctx, client, opts.Repo, opts.Registry, "cache-index")
+	before := len(mainIdx.Entries)
+
+	mergedShards := 0
+	for _, rawTag := range shardTags {
+		tag := SanitizeTag(rawTag)
+		if tag == "cache-index" {
+			continue
+		}
+		shardIdx, ok := loadIndexTag(ctx, client, opts.Repo, opts.Registry, tag)
+		if !ok {
+			log.Printf("[nixcache] shard %s not found, skipping", tag)
+			continue
+		}
+		mainIdx.Merge(shardIdx.Entries, shardIdx.GCRoots, shardIdx.PublicKey)
+		mergedShards++
+		log.Printf("[nixcache] merged shard %s (%d entries)", tag, len(shardIdx.Entries))
+	}
+
+	if mergedShards == 0 {
+		log.Printf("[nixcache] no shards found to merge")
+		return 0, nil
+	}
+
+	if err := publishIndexTag(ctx, client, mainIdx, "cache-index"); err != nil {
+		return 0, err
+	}
+	added := len(mainIdx.Entries) - before
+	log.Printf("[nixcache] cache-index merged from %d shard(s): +%d net new, %d total", mergedShards, added, len(mainIdx.Entries))
+	return added, nil
 }

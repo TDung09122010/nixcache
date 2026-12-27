@@ -82,23 +82,39 @@ func main() {
 		}
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
+		tag := envOr("NIXCACHE_TAG", "cache-index")
 		count, err := syncdelta.PushPaths(ctx, client, syncdelta.Options{
 			Repo:           repo,
 			Registry:       registry,
 			SigningKeyFile: os.Getenv("NIXCACHE_SIGNING_KEY_FILE"),
 			Workers:        workers,
 			WorkDir:        os.Getenv("NIXCACHE_WORK_DIR"),
+			Tag:            tag,
 		}, args)
 		if err != nil {
 			log.Fatalf("[nixcache] push failed: %v", err)
 		}
-		fmt.Printf("Uploaded %d new path(s) to %s/%s\n", count, registry, repo)
+		fmt.Printf("Uploaded %d new path(s) to %s/%s (tag=%s)\n", count, registry, repo, syncdelta.SanitizeTag(tag))
+	case "merge":
+		if len(args) == 0 {
+			log.Fatalf("usage: nixcache merge <shard-tag> [shard-tag...]")
+		}
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		added, err := syncdelta.MergeShards(ctx, client, syncdelta.Options{
+			Repo:     repo,
+			Registry: registry,
+		}, args)
+		if err != nil {
+			log.Fatalf("[nixcache] merge failed: %v", err)
+		}
+		fmt.Printf("Merged shards into cache-index (+%d net new)\n", added)
 	case "status":
 		localCall(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/_status", port))
 	case "refresh":
 		localCall(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/_refresh", port))
 	default:
-		fmt.Fprintf(os.Stderr, "Usage: nixcache [serve|push <paths...>|status|refresh]\n")
+		fmt.Fprintf(os.Stderr, "Usage: nixcache [serve|push <paths...>|merge <tags...>|status|refresh]\n")
 		os.Exit(1)
 	}
 }
