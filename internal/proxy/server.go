@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -29,6 +31,7 @@ type Config struct {
 	IndexDir       string
 	IndexTTL       time.Duration
 	UpstreamCaches []string
+	AdminToken     string
 }
 
 type Server struct {
@@ -39,6 +42,7 @@ type Server struct {
 	httpCli   *http.Client
 
 	refreshMu   sync.Mutex
+	inFlight    bool
 	lastRefresh time.Time
 }
 
@@ -70,6 +74,23 @@ func NewServer(cfg Config, ociClient *oci.Client) *Server {
 		log.Printf("[nixcache] loaded %d entries from disk cache", count)
 	}
 	return s
+}
+
+func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if s.cfg.AdminToken != "" {
+		expected := "Bearer " + s.cfg.AdminToken
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte(expected)) == 1 {
+			return true
+		}
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return false
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil && (host == "127.0.0.1" || host == "::1") {
+		return true
+	}
+	http.Error(w, "forbidden", http.StatusForbidden)
+	return false
 }
 
 func (s *Server) RefreshIndex(ctx context.Context) (int, error) {
@@ -105,19 +126,27 @@ func (s *Server) RefreshIndex(ctx context.Context) (int, error) {
 	return count, nil
 }
 
-func (s *Server) ensureFresh(ctx context.Context) {
+func (s *Server) ensureFresh(_ context.Context) {
 	s.refreshMu.Lock()
-	stale := time.Since(s.lastRefresh) > s.cfg.IndexTTL
-	s.refreshMu.Unlock()
-	if stale {
-		go func() {
-			rCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if _, err := s.RefreshIndex(rCtx); err != nil {
-				log.Printf("[nixcache] background refresh error: %v", err)
-			}
-		}()
+	if s.inFlight || time.Since(s.lastRefresh) <= s.cfg.IndexTTL {
+		s.refreshMu.Unlock()
+		return
 	}
+	s.inFlight = true
+	s.refreshMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.refreshMu.Lock()
+			s.inFlight = false
+			s.refreshMu.Unlock()
+		}()
+		rCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if _, err := s.RefreshIndex(rCtx); err != nil {
+			log.Printf("[nixcache] background refresh error: %v", err)
+		}
+	}()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -135,6 +164,9 @@ func (s *Server) Handler() http.Handler {
 			case p == "/public-key":
 				s.servePublicKey(w)
 			case p == "/_status":
+				if !s.requireAdmin(w, r) {
+					return
+				}
 				s.serveStatus(w)
 			case strings.HasSuffix(p, ".narinfo"):
 				s.ensureFresh(r.Context())
@@ -147,6 +179,9 @@ func (s *Server) Handler() http.Handler {
 			}
 		case http.MethodPost:
 			if p == "/_refresh" {
+				if !s.requireAdmin(w, r) {
+					return
+				}
 				s.handleRefresh(w, r)
 				return
 			}

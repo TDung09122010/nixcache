@@ -1,5 +1,5 @@
 name: "nixcache"
-description: "GHCR-backed Nix binary cache (unlimited public storage, zstd, O(1) index, shard+merge, configurable Priority)"
+description: "GHCR-backed Nix binary cache (unlimited public storage, zstd, O(1) index, shard+merge, gc, configurable Priority)"
 
 inputs:
   repo:
@@ -18,7 +18,7 @@ inputs:
     description: "Parallel compress/upload workers"
     default: "4"
   mode:
-    description: "serve (start proxy & configure Nix), push (upload unsigned store paths), or merge (merge shard tags into cache-index)"
+    description: "serve, stop, push, merge, or gc"
     default: "serve"
   tag:
     description: "Target OCI tag for mode=push (default: cache-index; use shard-<pkg> for parallel Stage 1)"
@@ -29,6 +29,15 @@ inputs:
   shards:
     description: "Space-separated shard tags to merge into cache-index when mode=merge"
     default: ""
+  keep-file:
+    description: "Path to newline-separated store hashes to retain when mode=gc"
+    default: ""
+  grace-period:
+    description: "Retention grace period for recent entries when mode=gc (e.g. 24h)"
+    default: "24h"
+  dry-run:
+    description: "When true in mode=gc, report candidates without modifying cache-index"
+    default: "true"
 
 runs:
   using: "composite"
@@ -45,28 +54,49 @@ runs:
         MODE: ${{ inputs.mode }}
         PUSH_PATHS: ${{ inputs.paths }}
         SHARD_TAGS: ${{ inputs.shards }}
+        KEEP_FILE: ${{ inputs.keep-file }}
+        GRACE_PERIOD: ${{ inputs.grace-period }}
+        DRY_RUN: ${{ inputs.dry-run }}
       run: |
         set -euo pipefail
+
+        PID_FILE="${RUNNER_TEMP}/nixcache.pid"
+        KEY_FILE="${RUNNER_TEMP}/nixcache-signing.key"
+
+        if [[ "$MODE" == "stop" ]]; then
+          if [[ -f "$PID_FILE" ]]; then
+            PID="$(cat "$PID_FILE")"
+            kill "$PID" 2>/dev/null || true
+            rm -f "$PID_FILE"
+          fi
+          rm -f "$KEY_FILE"
+          echo ">>> nixcache stopped and temp signing key removed"
+          exit 0
+        fi
 
         # Build nixcache from this action directory using Nix
         BIN="$(nix build --no-link --print-out-paths "path:${{ github.action_path }}#default")/bin/nixcache"
 
         if [[ -n "$SIGNING_KEY" ]]; then
-          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/nixcache-signing.key"
-          chmod 600 "$RUNNER_TEMP/nixcache-signing.key"
-          export NIXCACHE_SIGNING_KEY_FILE="$RUNNER_TEMP/nixcache-signing.key"
+          printf '%s\n' "$SIGNING_KEY" > "$KEY_FILE"
+          chmod 600 "$KEY_FILE"
+          export NIXCACHE_SIGNING_KEY_FILE="$KEY_FILE"
         fi
 
         if [[ "$MODE" == "serve" ]]; then
-          NIXCACHE_UPSTREAM="" "$BIN" serve >/tmp/nixcache.log 2>&1 &
-          for _ in $(seq 1 20); do
-            if curl -fs --max-time 2 http://127.0.0.1:37515/nix-cache-info >/dev/null 2>&1; then
-              break
-            fi
-            sleep 0.5
-          done
+          if [[ -f "$PID_FILE" ]] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
+            echo ">>> nixcache proxy already running (pid=$(cat "$PID_FILE"))"
+          else
+            NIXCACHE_UPSTREAM="" "$BIN" serve >/tmp/nixcache.log 2>&1 &
+            echo $! > "$PID_FILE"
+            for _ in $(seq 1 20); do
+              if curl -fs --max-time 2 http://127.0.0.1:37515/nix-cache-info >/dev/null 2>&1; then
+                break
+              fi
+              sleep 0.5
+            done
+          fi
 
-          # Append safely to nix.conf without overwriting existing extra-substituters
           NIX_CONF="/etc/nix/nix.conf"
           if [[ ! -w "$NIX_CONF" ]] && [[ ! -w "$(dirname "$NIX_CONF")" ]]; then
             NIX_CONF="${HOME}/.config/nix/nix.conf"
@@ -75,8 +105,14 @@ runs:
 
           append_nix_list() {
             local key="$1" val="$2" file="$3"
-            if grep -q "^${key} *=" "$file" 2>/dev/null; then
-              sed -i "s|^${key} *=.*|& ${val}|" "$file"
+            if grep -qE "^${key}[[:space:]]*=" "$file" 2>/dev/null; then
+              if grep -E "^${key}[[:space:]]*=" "$file" | grep -qwF -- "$val"; then
+                return 0
+              fi
+              awk -v k="$key" -v v="$val" '
+                $0 ~ "^"k"[[:space:]]*=" { print $0 " " v; next }
+                { print }
+              ' "$file" > "${file}.tmp" && mv "${file}.tmp" "$file"
             else
               echo "${key} = ${val}" >> "$file"
             fi
@@ -90,7 +126,7 @@ runs:
               append_nix_list "extra-trusted-public-keys" "$PUB" "$NIX_CONF"
             fi
           fi
-          echo ">>> nixcache proxy ready on http://127.0.0.1:37515 (priority=${NIXCACHE_PRIORITY})"
+          echo ">>> nixcache proxy ready on http://127.0.0.1:37515 (priority=${NIXCACHE_PRIORITY}, pid=$(cat "$PID_FILE"))"
         elif [[ "$MODE" == "push" ]]; then
           if [[ -z "$PUSH_PATHS" ]]; then
             echo ">>> No paths specified for mode=push"
@@ -105,9 +141,17 @@ runs:
           fi
           read -r -a SHARD_ARR <<< "$SHARD_TAGS"
           "$BIN" merge "${SHARD_ARR[@]}"
-          # Refresh running local proxy if present so subsequent nix build sees merged paths immediately
           curl -fs -X POST http://127.0.0.1:37515/_refresh >/dev/null 2>&1 || true
+        elif [[ "$MODE" == "gc" ]]; then
+          GC_ARGS=(--grace-period "$GRACE_PERIOD")
+          if [[ -n "$KEEP_FILE" ]]; then
+            GC_ARGS+=(--keep-file "$KEEP_FILE")
+          fi
+          if [[ "$DRY_RUN" == "true" ]]; then
+            GC_ARGS+=(--dry-run)
+          fi
+          "$BIN" gc "${GC_ARGS[@]}"
         else
-          echo "!!! Unknown mode: $MODE (expected 'serve', 'push', or 'merge')" >&2
+          echo "!!! Unknown mode: $MODE (expected 'serve', 'stop', 'push', 'merge', or 'gc')" >&2
           exit 1
         fi

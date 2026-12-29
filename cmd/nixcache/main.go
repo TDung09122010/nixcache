@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -41,6 +43,38 @@ func ghToken() string {
 	return os.Getenv("GH_TOKEN")
 }
 
+func loadKeepHashes(path string) (map[string]bool, error) {
+	keep := map[string]bool{}
+	if path == "" {
+		return keep, nil
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "/nix/store/") {
+			line = strings.TrimPrefix(line, "/nix/store/")
+			if idx := strings.IndexByte(line, '-'); idx > 0 {
+				line = line[:idx]
+			}
+		}
+		if len(line) >= 32 {
+			keep[line[:32]] = true
+		} else {
+			keep[line] = true
+		}
+	}
+	return keep, sc.Err()
+}
+
 func main() {
 	cmd := "serve"
 	var args []string
@@ -56,8 +90,9 @@ func main() {
 	priority := envInt("NIXCACHE_PRIORITY", 25)
 	ttlSec := envInt("NIXCACHE_INDEX_TTL", 300)
 	workers := envInt("NIXCACHE_WORKERS", 4)
-	upstreamRaw := os.Getenv("NIXCACHE_UPSTREAM")
-	if upstreamRaw == "" {
+
+	upstreamRaw, upstreamSet := os.LookupEnv("NIXCACHE_UPSTREAM")
+	if !upstreamSet {
 		upstreamRaw = "https://cache.nixos.org"
 	}
 	upstreams := strings.Fields(upstreamRaw)
@@ -75,6 +110,7 @@ func main() {
 			IndexDir:       os.Getenv("NIXCACHE_INDEX_DIR"),
 			IndexTTL:       time.Duration(ttlSec) * time.Second,
 			UpstreamCaches: upstreams,
+			AdminToken:     os.Getenv("NIXCACHE_ADMIN_TOKEN"),
 		})
 	case "push":
 		if len(args) == 0 {
@@ -84,12 +120,13 @@ func main() {
 		defer cancel()
 		tag := envOr("NIXCACHE_TAG", "cache-index")
 		count, err := syncdelta.PushPaths(ctx, client, syncdelta.Options{
-			Repo:           repo,
-			Registry:       registry,
-			SigningKeyFile: os.Getenv("NIXCACHE_SIGNING_KEY_FILE"),
-			Workers:        workers,
-			WorkDir:        os.Getenv("NIXCACHE_WORK_DIR"),
-			Tag:            tag,
+			Repo:               repo,
+			Registry:           registry,
+			SigningKeyFile:     os.Getenv("NIXCACHE_SIGNING_KEY_FILE"),
+			Workers:            workers,
+			WorkDir:            os.Getenv("NIXCACHE_WORK_DIR"),
+			Tag:                tag,
+			ExcludedKeyPattern: os.Getenv("NIXCACHE_EXCLUDED_KEY_PATTERN"),
 		}, args)
 		if err != nil {
 			log.Fatalf("[nixcache] push failed: %v", err)
@@ -109,12 +146,41 @@ func main() {
 			log.Fatalf("[nixcache] merge failed: %v", err)
 		}
 		fmt.Printf("Merged shards into cache-index (+%d net new)\n", added)
+	case "gc":
+		fs := flag.NewFlagSet("gc", flag.ExitOnError)
+		keepFile := fs.String("keep-file", "", "File containing store hashes (or /nix/store paths) to keep")
+		graceStr := fs.String("grace-period", "24h", "Retain entries newer than this duration")
+		dryRun := fs.Bool("dry-run", false, "Report entries to prune without publishing a new index")
+		_ = fs.Parse(args)
+
+		grace, err := time.ParseDuration(*graceStr)
+		if err != nil {
+			log.Fatalf("[nixcache] invalid --grace-period %q: %v", *graceStr, err)
+		}
+		keep, err := loadKeepHashes(*keepFile)
+		if err != nil {
+			log.Fatalf("[nixcache] failed reading --keep-file %q: %v", *keepFile, err)
+		}
+
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+		kept, pruned, err := syncdelta.RunGC(ctx, client, syncdelta.GCOptions{
+			Repo:        repo,
+			Registry:    registry,
+			KeepHashes:  keep,
+			GracePeriod: grace,
+			DryRun:      *dryRun,
+		})
+		if err != nil {
+			log.Fatalf("[nixcache] gc failed: %v", err)
+		}
+		fmt.Printf("GC finished: kept=%d pruned=%d dry_run=%v\n", kept, pruned, *dryRun)
 	case "status":
 		localCall(http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/_status", port))
 	case "refresh":
 		localCall(http.MethodPost, fmt.Sprintf("http://127.0.0.1:%d/_refresh", port))
 	default:
-		fmt.Fprintf(os.Stderr, "Usage: nixcache [serve|push <paths...>|merge <tags...>|status|refresh]\n")
+		fmt.Fprintf(os.Stderr, "Usage: nixcache [serve|push <paths...>|merge <tags...>|gc [--keep-file F] [--grace-period 24h] [--dry-run]|status|refresh]\n")
 		os.Exit(1)
 	}
 }
@@ -145,7 +211,7 @@ func runServe(client *oci.Client, cfg proxy.Config) {
 		_ = httpSrv.Shutdown(ctx)
 	}()
 
-	log.Printf("[nixcache] listening on http://%s (repo=%s priority=%d ttl=%s)", addr, cfg.Repo, cfg.Priority, cfg.IndexTTL)
+	log.Printf("[nixcache] listening on http://%s (repo=%s priority=%d ttl=%s upstreams=%d)", addr, cfg.Repo, cfg.Priority, cfg.IndexTTL, len(cfg.UpstreamCaches))
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[nixcache] server error: %v", err)
 	}
@@ -155,6 +221,9 @@ func localCall(method, url string) {
 	req, err := http.NewRequest(method, url, nil)
 	if err != nil {
 		log.Fatalf("%v", err)
+	}
+	if tok := os.Getenv("NIXCACHE_ADMIN_TOKEN"); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	cli := &http.Client{Timeout: 30 * time.Second}
 	resp, err := cli.Do(req)

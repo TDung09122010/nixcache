@@ -3,12 +3,16 @@ package syncdelta
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -18,13 +22,16 @@ import (
 	"github.com/TDung09122010/nixcache/internal/oci"
 )
 
+const nixBase32Alphabet = "0123456789abcdfghijklmnpqrsvwxyz"
+
 type Options struct {
-	Repo           string
-	Registry       string
-	SigningKeyFile string
-	Workers        int
-	WorkDir        string
-	Tag            string // target OCI tag ("cache-index" by default, or "shard-<pkg>")
+	Repo               string
+	Registry           string
+	SigningKeyFile     string
+	Workers            int
+	WorkDir            string
+	Tag                string // target OCI tag ("cache-index" by default, or "shard-<pkg>")
+	ExcludedKeyPattern string // optional regex for signing keys to ignore
 }
 
 func SanitizeTag(tag string) string {
@@ -45,9 +52,30 @@ func SanitizeTag(tag string) string {
 		return "cache-index"
 	}
 	if len(out) > 128 {
-		out = out[:128]
+		sum := sha256.Sum256([]byte(tag))
+		suffix := "-" + hex.EncodeToString(sum[:4])
+		out = strings.TrimRight(out[:128-len(suffix)], ".-") + suffix
 	}
 	return out
+}
+
+func encodeNixBase32(src []byte) string {
+	if len(src) == 0 {
+		return ""
+	}
+	outLen := (len(src)*8-1)/5 + 1
+	out := make([]byte, outLen)
+	for n := outLen - 1; n >= 0; n-- {
+		b := n * 5
+		i := b / 8
+		j := b % 8
+		c := src[i] >> j
+		if i+1 < len(src) {
+			c |= src[i+1] << (8 - j)
+		}
+		out[outLen-1-n] = nixBase32Alphabet[c&0x1f]
+	}
+	return string(out)
 }
 
 func loadIndexTag(ctx context.Context, client *oci.Client, repo, registry, tag string) (index.Index, bool) {
@@ -103,6 +131,15 @@ func (p nixPathInfo) allSigs() []string {
 	return p.Sigs
 }
 
+func (p nixPathInfo) hasNonExcludedSig(excl *regexp.Regexp) bool {
+	for _, sig := range p.allSigs() {
+		if excl == nil || !excl.MatchString(sig) {
+			return true
+		}
+	}
+	return false
+}
+
 func storeHash(storePath string) string {
 	base := filepath.Base(storePath)
 	if len(base) >= 32 {
@@ -155,6 +192,16 @@ func queryClosure(ctx context.Context, roots []string) ([]nixPathInfo, error) {
 	return parsePathInfoList(out)
 }
 
+func queryPaths(ctx context.Context, paths []string) ([]nixPathInfo, error) {
+	args := append([]string{"path-info", "--json"}, paths...)
+	cmd := exec.CommandContext(ctx, "nix", args...)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("nix path-info: %w", err)
+	}
+	return parsePathInfoList(out)
+}
+
 func derivePublicKey(ctx context.Context, secretKeyFile string) (string, error) {
 	if secretKeyFile == "" {
 		return "", nil
@@ -189,50 +236,42 @@ func pickCompressor() (name, ext, compression string, args []string) {
 	return "xz", ".nar.xz", "xz", []string{"-T0", "-1"}
 }
 
-func dumpAndCompress(ctx context.Context, storePath, outFile, compBin string, compArgs []string) error {
+func dumpCompressAndHash(ctx context.Context, storePath, outFile, compBin string, compArgs []string) (string, error) {
 	out, err := os.Create(outFile)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer out.Close()
 
+	hasher := sha256.New()
 	dumpCmd := exec.CommandContext(ctx, "nix-store", "--dump", storePath)
 	compCmd := exec.CommandContext(ctx, compBin, compArgs...)
 
 	pipe, err := dumpCmd.StdoutPipe()
 	if err != nil {
-		return err
+		return "", err
 	}
 	compCmd.Stdin = pipe
-	compCmd.Stdout = out
+	compCmd.Stdout = io.MultiWriter(out, hasher)
 	compCmd.Stderr = os.Stderr
 	dumpCmd.Stderr = os.Stderr
 
 	if err := compCmd.Start(); err != nil {
-		return err
+		return "", err
 	}
 	if err := dumpCmd.Start(); err != nil {
 		_ = compCmd.Process.Kill()
-		return err
+		return "", err
 	}
 	compErr := compCmd.Wait()
 	dumpErr := dumpCmd.Wait()
 	if dumpErr != nil {
-		return fmt.Errorf("nix-store --dump %s: %w", storePath, dumpErr)
+		return "", fmt.Errorf("nix-store --dump %s: %w", storePath, dumpErr)
 	}
 	if compErr != nil {
-		return fmt.Errorf("%s %s: %w", compBin, storePath, compErr)
+		return "", fmt.Errorf("%s %s: %w", compBin, storePath, compErr)
 	}
-	return nil
-}
-
-func nixFileHashBase32(ctx context.Context, path string) (string, error) {
-	cmd := exec.CommandContext(ctx, "nix", "hash", "file", "--type", "sha256", "--base32", path)
-	out, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("nix hash file %s: %w", path, err)
-	}
-	return strings.TrimSpace(string(out)), nil
+	return encodeNixBase32(hasher.Sum(nil)), nil
 }
 
 func formatNarInfo(info nixPathInfo, hash, ext, compression, fileHash string, fileSize int64) string {
@@ -268,6 +307,15 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 	if opts.Workers <= 0 {
 		opts.Workers = 4
 	}
+	var exclRe *regexp.Regexp
+	if opts.ExcludedKeyPattern != "" {
+		var err error
+		exclRe, err = regexp.Compile(opts.ExcludedKeyPattern)
+		if err != nil {
+			return 0, fmt.Errorf("invalid ExcludedKeyPattern %q: %w", opts.ExcludedKeyPattern, err)
+		}
+	}
+
 	workDir := opts.WorkDir
 	if workDir == "" {
 		var err error
@@ -280,18 +328,15 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 
 	targetTag := SanitizeTag(opts.Tag)
 
-	// 1. Load main cache-index as baseline (to avoid re-uploading already cached paths)
 	mainIdx, _ := loadIndexTag(ctx, client, opts.Repo, opts.Registry, "cache-index")
 	log.Printf("[nixcache] main cache-index entries: %d (target tag: %s)", len(mainIdx.Entries), targetTag)
 
-	// When writing to a shard tag, keep shard state separate from cache-index
 	idx := mainIdx
 	if targetTag != "cache-index" {
 		idx, _ = loadIndexTag(ctx, client, opts.Repo, opts.Registry, targetTag)
 		log.Printf("[nixcache] existing shard %s entries: %d", targetTag, len(idx.Entries))
 	}
 
-	// 2. Inspect closure once and keep only unsigned paths not yet in GHCR
 	closure, err := queryClosure(ctx, rootPaths)
 	if err != nil {
 		return 0, err
@@ -300,7 +345,7 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 	var toUploadPaths []string
 	seen := map[string]struct{}{}
 	for _, p := range closure {
-		if p.Path == "" || len(p.allSigs()) > 0 {
+		if p.Path == "" || p.hasNonExcludedSig(exclRe) {
 			continue
 		}
 		h := storeHash(p.Path)
@@ -324,14 +369,14 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 	}
 	log.Printf("[nixcache] locally-built paths to upload: %d", len(toUploadPaths))
 
-	// 3. Sign locally & derive public key to embed in cache-index.json
+	// Abort push if signing fails so unsigned paths are never published to require-sigs clients
 	publicKey := ""
 	if opts.SigningKeyFile != "" {
 		if err := signPaths(ctx, opts.SigningKeyFile, toUploadPaths); err != nil {
-			log.Printf("[nixcache] warning: signing failed: %v", err)
-		} else {
-			log.Printf("[nixcache] signed %d paths", len(toUploadPaths))
+			return 0, fmt.Errorf("aborting push: signing failed: %w", err)
 		}
+		log.Printf("[nixcache] signed %d paths", len(toUploadPaths))
+
 		pk, err := derivePublicKey(ctx, opts.SigningKeyFile)
 		if err != nil {
 			log.Printf("[nixcache] warning: could not derive public key: %v", err)
@@ -340,8 +385,8 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 		}
 	}
 
-	// Re-query path-info for exact signatures after signing
-	signedInfos, err := queryClosure(ctx, toUploadPaths)
+	// Query only the paths being uploaded (non-recursive) to capture fresh signatures
+	signedInfos, err := queryPaths(ctx, toUploadPaths)
 	if err != nil {
 		return 0, err
 	}
@@ -353,7 +398,6 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 	compBin, ext, compression, compArgs := pickCompressor()
 	log.Printf("[nixcache] compressing with %s (%s) using %d worker(s)", compBin, ext, opts.Workers)
 
-	// 4. Concurrent compress -> upload -> delete temp file
 	type result struct {
 		hash  string
 		entry index.Entry
@@ -384,14 +428,7 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 					continue
 				}
 				narFile := filepath.Join(workDir, h+ext)
-				if err := dumpAndCompress(ctx, storePath, narFile, compBin, compArgs); err != nil {
-					_ = os.Remove(narFile)
-					resMu.Lock()
-					results = append(results, result{hash: h, err: err})
-					resMu.Unlock()
-					continue
-				}
-				fileHash, err := nixFileHashBase32(ctx, narFile)
+				fileHash, err := dumpCompressAndHash(ctx, storePath, narFile, compBin, compArgs)
 				if err != nil {
 					_ = os.Remove(narFile)
 					resMu.Lock()
@@ -400,7 +437,7 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 					continue
 				}
 				digest, size, err := client.PushBlobFile(ctx, narFile)
-				_ = os.Remove(narFile) // free disk immediately
+				_ = os.Remove(narFile)
 				if err != nil {
 					resMu.Lock()
 					results = append(results, result{hash: h, err: err})
@@ -441,7 +478,6 @@ func PushPaths(ctx context.Context, client *oci.Client, opts Options, rootPaths 
 		return 0, fmt.Errorf("all %d upload(s) failed", failures)
 	}
 
-	// 5. Merge and publish cache-index manifest with embedded public_key
 	newRoots := make([]string, 0, len(rootPaths))
 	for _, p := range rootPaths {
 		newRoots = append(newRoots, storeHash(p))
