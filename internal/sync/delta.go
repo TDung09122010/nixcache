@@ -183,7 +183,7 @@ func parsePathInfoList(data []byte) ([]nixPathInfo, error) {
 }
 
 func queryClosure(ctx context.Context, roots []string) ([]nixPathInfo, error) {
-	args := append([]string{"path-info", "--json", "--recursive"}, roots...)
+	args := append([]string{"path-info", "--json", "--json-format", "1", "--recursive"}, roots...)
 	cmd := exec.CommandContext(ctx, "nix", args...)
 	out, err := cmd.Output()
 	if err != nil {
@@ -193,7 +193,7 @@ func queryClosure(ctx context.Context, roots []string) ([]nixPathInfo, error) {
 }
 
 func queryPaths(ctx context.Context, paths []string) ([]nixPathInfo, error) {
-	args := append([]string{"path-info", "--json"}, paths...)
+	args := append([]string{"path-info", "--json", "--json-format", "1"}, paths...)
 	cmd := exec.CommandContext(ctx, "nix", args...)
 	out, err := cmd.Output()
 	if err != nil {
