@@ -62,14 +62,15 @@ jobs:
           echo "src_hash=${SRC_HASH}" >> "$GITHUB_OUTPUT"
           echo ">>> SRC_HASH=${SRC_HASH}"
 
-      - name: Check if bin-latest already matches SRC_HASH
+      - name: Check if bin-latest already matches current source
         id: check
         env:
           GH_TOKEN: ${{ github.token }}
           SRC_HASH: ${{ steps.hash.outputs.src_hash }}
         run: |
-          read -r CUR_HASH _ < <(curl -fsSL --max-time 10 "https://github.com/${GITHUB_REPOSITORY}/releases/download/bin-latest/nixcache.hash" 2>/dev/null || true)
-          if [[ -n "${CUR_HASH:-}" && "$CUR_HASH" == "$SRC_HASH" ]]; then
+          RAW_HASH="$(curl -fsSL --max-time 10 "https://github.com/${GITHUB_REPOSITORY}/releases/download/bin-latest/nixcache.hash" 2>/dev/null || true)"
+          CUR_HASH="$(printf '%s\n' "$RAW_HASH" | awk 'NR==1 {print $1}')"
+          if [[ -n "$CUR_HASH" && "$CUR_HASH" == "$SRC_HASH" ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
             echo ">>> bin-latest already up to date (${SRC_HASH}), skipping rebuild."
           else
