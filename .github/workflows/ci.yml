@@ -23,6 +23,7 @@ jobs:
       - name: Vet and build
         run: |
           go vet ./...
+          go test ./...
           go build ./cmd/nixcache
 
   nix-build:
@@ -35,3 +36,66 @@ jobs:
 
       - name: Build nixcache package
         run: nix build --no-link .#default
+
+  release-bin:
+    name: Build & publish static binary (bin-latest)
+    needs: go-check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: nixcache-release-bin
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Compute source hash
+        id: hash
+        run: |
+          SRC_HASH="$(find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')"
+          echo "src_hash=${SRC_HASH}" >> "$GITHUB_OUTPUT"
+          echo ">>> SRC_HASH=${SRC_HASH}"
+
+      - name: Check if bin-latest already matches SRC_HASH
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRC_HASH: ${{ steps.hash.outputs.src_hash }}
+        run: |
+          read -r CUR_HASH _ < <(curl -fsSL --max-time 10 "https://github.com/${GITHUB_REPOSITORY}/releases/download/bin-latest/nixcache.hash" 2>/dev/null || true)
+          if [[ -n "${CUR_HASH:-}" && "$CUR_HASH" == "$SRC_HASH" ]]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo ">>> bin-latest already up to date (${SRC_HASH}), skipping rebuild."
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build static linux/amd64 binary
+        if: steps.check.outputs.skip != 'true'
+        env:
+          SRC_HASH: ${{ steps.hash.outputs.src_hash }}
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o nixcache-linux-amd64 ./cmd/nixcache
+          BIN_SHA256="$(sha256sum nixcache-linux-amd64 | awk '{print $1}')"
+          printf '%s %s\n' "$SRC_HASH" "$BIN_SHA256" > nixcache.hash
+          ls -lh nixcache-linux-amd64 nixcache.hash
+          cat nixcache.hash
+
+      - name: Upload to rolling release bin-latest
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view bin-latest >/dev/null 2>&1; then
+            gh release upload bin-latest nixcache-linux-amd64 nixcache.hash --clobber
+          else
+            gh release create bin-latest nixcache-linux-amd64 nixcache.hash \
+              --title "nixcache prebuilt binary (rolling)" \
+              --notes "Rolling static linux/amd64 binary used by action.yml for fast CI startup."
+          fi

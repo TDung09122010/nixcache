@@ -62,6 +62,10 @@ runs:
 
         PID_FILE="${RUNNER_TEMP}/nixcache.pid"
         KEY_FILE="${RUNNER_TEMP}/nixcache-signing.key"
+        BIN="${RUNNER_TEMP}/nixcache-bin"
+        BIN_HASH_FILE="${RUNNER_TEMP}/nixcache-bin.hash"
+        ACTION_DIR="${{ github.action_path }}"
+        RELEASE_BASE="https://github.com/TDung09122010/nixcache/releases/download/bin-latest"
 
         if [[ "$MODE" == "stop" ]]; then
           if [[ -f "$PID_FILE" ]]; then
@@ -74,8 +78,45 @@ runs:
           exit 0
         fi
 
-        # Build nixcache from this action directory using Nix
-        BIN="$(nix build --no-link --print-out-paths "path:${{ github.action_path }}#default")/bin/nixcache"
+        # 3-tier binary resolution with BIN_SHA256 integrity verification:
+        # 1) $RUNNER_TEMP cache (0s) -> 2) Release bin-latest (<1s) -> 3) fallback nix build
+        SRC_HASH="$(cd "$ACTION_DIR" && find . -type f \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) | LC_ALL=C sort | xargs sha256sum | sha256sum | awk '{print $1}')"
+
+        if [[ -x "$BIN" && -f "$BIN_HASH_FILE" && "$(cat "$BIN_HASH_FILE")" == "$SRC_HASH" ]]; then
+          echo ">>> Using cached nixcache binary from RUNNER_TEMP"
+        else
+          DOWNLOADED="false"
+          if [[ "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
+            read -r REL_HASH REL_BIN_SHA < <(curl -fsSL --max-time 5 "${RELEASE_BASE}/nixcache.hash" 2>/dev/null || true)
+            if [[ -n "${REL_HASH:-}" && -n "${REL_BIN_SHA:-}" && "$REL_HASH" == "$SRC_HASH" ]]; then
+              if curl -fsSL --max-time 20 -o "${BIN}.tmp" "${RELEASE_BASE}/nixcache-linux-amd64" 2>/dev/null; then
+                GOT_SHA="$(sha256sum "${BIN}.tmp" | awk '{print $1}')"
+                if [[ "$GOT_SHA" == "$REL_BIN_SHA" ]]; then
+                  chmod +x "${BIN}.tmp"
+                  mv "${BIN}.tmp" "$BIN"
+                  printf '%s' "$SRC_HASH" > "$BIN_HASH_FILE"
+                  DOWNLOADED="true"
+                  echo ">>> Downloaded and verified prebuilt nixcache binary (bin-latest)"
+                else
+                  echo ">>> Binary SHA256 mismatch (expected=${REL_BIN_SHA}, got=${GOT_SHA}), falling back to nix build"
+                  rm -f "${BIN}.tmp"
+                fi
+              else
+                rm -f "${BIN}.tmp"
+              fi
+            else
+              echo ">>> Release bin-latest hash mismatch (rel=${REL_HASH:-none}, src=${SRC_HASH}), falling back to nix build"
+            fi
+          fi
+
+          if [[ "$DOWNLOADED" != "true" ]]; then
+            BUILT="$(nix build --no-link --print-out-paths "path:${ACTION_DIR}#default")/bin/nixcache"
+            cp -f "$BUILT" "$BIN"
+            chmod +x "$BIN"
+            printf '%s' "$SRC_HASH" > "$BIN_HASH_FILE"
+            echo ">>> Built nixcache from source via Nix and cached in RUNNER_TEMP"
+          fi
+        fi
 
         if [[ -n "$SIGNING_KEY" ]]; then
           printf '%s\n' "$SIGNING_KEY" > "$KEY_FILE"
